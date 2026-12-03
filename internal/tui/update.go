@@ -34,6 +34,25 @@ func tickActiveJobs() tea.Cmd {
 
 var logChan chan string
 
+// reconcileBeforeTransition enforces the same truth rule the CLI reconciling
+// hook enforces — a dead scheduler cannot leave Up rows behind — right
+// before the TUI flips a flag and spawns a daemon. A TUI that stayed open
+// across a crash must not resurrect stale schedules when it legitimizes a
+// new boot.
+func (m *model) reconcileBeforeTransition() {
+	if m.db == nil || config.ProbeDaemonState() != config.DaemonProbeConfirmedDead {
+		return
+	}
+	_ = m.db.ClearActiveJobs()
+	if active, err := m.db.GetActiveMinions(); err == nil {
+		for filename, isActive := range active {
+			if isActive {
+				_ = m.db.SetMinionStatus(filename, false)
+			}
+		}
+	}
+}
+
 func listenForLogs(c chan string) tea.Cmd {
 	return func() tea.Msg {
 		if c == nil {
@@ -909,35 +928,49 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.syncBuilderViewport()
 				}
 					case key.Matches(msg, m.keys.Toggle):
-						if len(m.minions) > 0 {
-							selected := m.minions[m.cursor]
-							if selected.Enabled != nil && !*selected.Enabled {
-								return m, nil
-							}
-							if m.db != nil {
-								currentState := m.db.GetMinionStatus(selected.Filename)
-								newState := !currentState
-								_ = m.db.SetMinionStatus(selected.Filename, newState)
-								
-								if newState {
-									m.upCount++
-									if !m.daemonRunning {
-										c := exec.Command(os.Args[0], "run", "-d")
-										_ = c.Run()
-										m.daemonRunning = true
+							if len(m.minions) > 0 {
+								selected := m.minions[m.cursor]
+								if selected.Enabled != nil && !*selected.Enabled {
+									return m, nil
+								}
+								if m.db != nil {
+									// A TUI that stayed open across a crash
+									// must not resurrect stale schedules:
+									// enforce the truth rule before flipping
+									// this flag and legitimizing a boot.
+									m.reconcileBeforeTransition()
+									// Hold the scheduler lock while the flag
+									// is written and the daemon is spawned: a
+									// concurrent reconcile stands down, it
+									// never blocks on the spawn itself.
+									unlock, lockErr := config.LockScheduler()
+									currentState := m.db.GetMinionStatus(selected.Filename)
+									newState := !currentState
+									_ = m.db.SetMinionStatus(selected.Filename, newState)
+
+									if newState {
+										m.upCount++
+										if !m.daemonRunning {
+											c := exec.Command(os.Args[0], "run", "-d")
+											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
+											_ = c.Run()
+											m.daemonRunning = true
+										}
+									} else {
+										m.upCount--
+										if m.upCount <= 0 && m.daemonRunning {
+											c := exec.Command(os.Args[0], "down")
+											_ = c.Run()
+											m.daemonRunning = false
+										}
 									}
-								} else {
-									m.upCount--
-									if m.upCount <= 0 && m.daemonRunning {
-										c := exec.Command(os.Args[0], "down")
-										_ = c.Run()
-										m.daemonRunning = false
+									if lockErr == nil {
+										unlock()
 									}
 								}
-							}
-							return m, nil
-						}
-			case key.Matches(msg, m.keys.Enter):
+								return m, nil
+								}
+								case key.Matches(msg, m.keys.Enter):
 				if len(m.minions) > 0 {
 					m.focusFilename = m.minions[m.cursor].Filename
 					m.state = stateDetail
@@ -1099,6 +1132,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 									return m, nil
 								}
 								if m.db != nil {
+									// Detail-view guard, shared for the same
+									// reason: reconcile stale flags before
+									// legitimizing a fresh boot.
+									m.reconcileBeforeTransition()
+									unlock, lockErr := config.LockScheduler()
 									currentState := m.db.GetMinionStatus(selected.Filename)
 									newState := !currentState
 									_ = m.db.SetMinionStatus(selected.Filename, newState)
@@ -1106,6 +1144,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 										m.upCount++
 										if !m.daemonRunning {
 											c := exec.Command(os.Args[0], "run", "-d")
+											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
 											_ = c.Run()
 											m.daemonRunning = true
 										}
@@ -1117,6 +1156,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 											m.daemonRunning = false
 										}
 									}
+									if lockErr == nil {
+										unlock()
+									}
 								}
 								return m, nil
 							}
@@ -1126,9 +1168,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								m.focusFilename = selected.Filename
 								if !m.activeJobs[selected.Filename] {
 									if m.db != nil {
+										// One-shot queue: same truth rule — a
+										// TUI open across a crash must not
+										// resurrect stale schedules on boot.
+										m.reconcileBeforeTransition()
 										_ = m.db.QueueRun(selected.Filename)
 										if !m.daemonRunning {
 											c := exec.Command(os.Args[0], "run", "-d")
+											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
 											_ = c.Run()
 											m.daemonRunning = true
 										}
@@ -1266,11 +1313,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.isBlinking && m.charTick >= m.blinkEnd {
 			m.isBlinking = false
 		}
-		if _, err := os.Stat(config.PIDPath); err == nil {
-			m.daemonRunning = true
-		} else {
-			m.daemonRunning = false
-		}
+		m.daemonRunning = config.DaemonRunning()
 		
 		return m, tickActiveJobs()
 	}

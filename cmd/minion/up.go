@@ -21,11 +21,11 @@ If you pass "all", it will schedule all minions that are not explicitly marked e
 Usage:
   minion up event_finder
   minion up all`,
-	Args:  cobra.ExactArgs(1),
+	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 		target := args[0]
-		
+
 		if target != "all" && !strings.HasSuffix(target, ".yaml") && !strings.HasSuffix(target, ".yml") {
 			target += ".yaml"
 		}
@@ -43,6 +43,19 @@ Usage:
 			os.Exit(1)
 		}
 
+		// Hold the scheduler lock from the first flag write through the
+		// daemon boot: a concurrent reconcile must not clear a flag that a
+		// just-booted daemon is about to legitimize.
+		unlock, lockErr := config.LockScheduler()
+		if lockErr == nil {
+			defer unlock()
+		}
+
+		var touched []struct {
+			name    string
+			prior   bool
+			display string
+		}
 		startedCount := 0
 		for _, m := range minions {
 			if target == "all" || m.Filename == target || m.Name == target {
@@ -54,31 +67,51 @@ Usage:
 					continue
 				}
 
-					if err := dbStore.SetMinionStatus(m.Filename, true); err != nil {
-						fmt.Printf("Error starting %s: %v\n", m.Name, err)
-						continue
-					}
-					startedCount++
-					
-					displayName := strings.TrimSuffix(m.Filename, ".yaml")
-					displayName = strings.TrimSuffix(displayName, ".yml")
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", displayName)))
+				prior := dbStore.GetMinionStatus(m.Filename)
+				if err := dbStore.SetMinionStatus(m.Filename, true); err != nil {
+					fmt.Printf("Error starting %s: %v\n", m.Name, err)
+					continue
 				}
-			}
+				startedCount++
 
-			if startedCount == 0 {
-				if target == "all" {
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("No minions found to start."))
-				} else {
-					displayName := strings.TrimSuffix(target, ".yaml")
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Minion %s not found.", displayName)))
+				displayName := strings.TrimSuffix(m.Filename, ".yaml")
+				displayName = strings.TrimSuffix(displayName, ".yml")
+				touched = append(touched, struct {
+					name    string
+					prior   bool
+					display string
+				}{m.Filename, prior, displayName})
+			}
+		}
+
+		if startedCount == 0 {
+			if target == "all" {
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("No minions found to start."))
+			} else {
+				displayName := strings.TrimSuffix(target, ".yaml")
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Minion %s not found.", displayName)))
+			}
+			os.Exit(1)
+		}
+
+		if !isDaemonRunning() {
+			if !runDetached() {
+				// The daemon never confirmed readiness: do not report a
+				// successful activation, and flip the touched minions
+				// Down. No boot proof means no scheduler is scheduling
+				// anything, so honest-Down beats restoring a possibly
+				// stale Up that no later reconcile could verify anyway.
+				for _, t := range touched {
+					_ = dbStore.SetMinionStatus(t.name, false)
+					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled. Use `minion up` to re-enable.", t.display)))
 				}
 				os.Exit(1)
 			}
+		}
 
-			if !isDaemonRunning() {
-				runDetached()
-			}
+		for _, t := range touched {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", t.display)))
+		}
 		},
 }
 

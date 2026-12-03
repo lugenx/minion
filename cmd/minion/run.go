@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,7 +56,10 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 		checkPIDLock()
 
 		if detached {
-			runDetached()
+			if !runDetached() {
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup."))
+				os.Exit(1)
+			}
 			return nil
 		}
 
@@ -143,35 +145,44 @@ func writeInlineResults(w io.Writer, items []types.Item) error {
 }
 
 func checkPIDLock() {
-	if pidBytes, err := os.ReadFile(config.PIDPath); err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil {
-			if process, err := os.FindProcess(pid); err == nil {
-				// On Unix, FindProcess always succeeds. Sending signal 0 checks if it's alive.
-				if err := process.Signal(syscall.Signal(0)); err == nil {
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
-					os.Exit(1)
-				}
-			}
-		}
+	if isDaemonRunning() {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
+		os.Exit(1)
+	}
+	// Uncertainty with a pid file present means we cannot prove the old
+	// daemon is gone (unreadable/unclassifiable record). Starting a second
+	// master would erase the live worker's job rows; refuse instead.
+	if config.ProbeDaemonState() == config.DaemonProbeUncertain && config.PIDFilePresent() {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Cannot verify the state of a recorded daemon: the PID file exists but is unreadable. Refusing to start a second scheduler.")) 
+		os.Exit(1)
 	}
 }
 
 func isDaemonRunning() bool {
-	if pidBytes, err := os.ReadFile(config.PIDPath); err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil {
-			if process, err := os.FindProcess(pid); err == nil {
-				if err := process.Signal(syscall.Signal(0)); err == nil {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return config.DaemonRunning()
 }
 
-func runDetached() {
+// selfBootTime reads this process's own /proc start time so the PID file
+// can record (pid, bootTime) pairs: the probe later proves ownership via
+// that pair instead of guessing from the binary name.
+func selfBootTime() string {
+	raw, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return ""
+	}
+	s := string(raw)
+	close := strings.LastIndex(s, ")")
+	if close < 0 || close+2 >= len(s) {
+		return ""
+	}
+	fields := strings.Fields(s[close+2:])
+	if len(fields) < 20 {
+		return ""
+	}
+	return fields[19]
+}
+
+func runDetached() bool {
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Printf("Failed to get executable path: %v\n", err)
@@ -179,6 +190,7 @@ func runDetached() {
 	}
 
 	cmd := exec.Command(exe, "run")
+	cmd.Env = append(os.Environ(), daemonSpawnedEnv+"=1")
 	setSysProcAttr(cmd)
 
 	logFile, err := os.OpenFile(config.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
@@ -194,13 +206,64 @@ func runDetached() {
 		os.Exit(1)
 	}
 
-	// Wait up to 2 seconds for the background process to write the PID file
-	for i := 0; i < 20; i++ {
-		if _, err := os.Stat(config.PIDPath); err == nil {
-			break
+	// Wait until the freshly started child proves it booted. The daemon
+	// writes its PID file and an ack record (<pid> <bootTime>) at startup;
+	// the pid file can be transient, while the ack persists for the parent
+	// to read. An ack of "<pid> <bootTime> done" means the daemon finished
+	// its first empty-fleet loop and exited normally — a bare ack without
+	// the marker with the PID file gone means the child died mid-boot (its
+	// deferred cleanup removed the PID file) and must NOT count as
+	// success. Success:
+	//   - the ack's record matches the live PID file and the probe says
+	//     alive (owned daemon, boot complete);
+	//   - or the ack carries the done marker and the PID file is gone
+	//     (booted, empty fleet, normal idle exit).
+	// A foreign instance's pid record never counts as ready: our child's
+	// ack must match it.
+	_ = os.Remove(config.AckPath) // clear stale acks from earlier boots
+	// NOTE: a bare ack + alive-but-mismatched record (a foreign instance
+	// clobbering the PID file) keeps waiting: the child republishes its
+	// record or the parent times out and flips touched minions Down.
+	pollCap := 300 // ~30s, wide enough for slow boots (large masks.yaml)
+	for i := 0; i < pollCap; i++ {
+		ackBytes, _ := os.ReadFile(config.AckPath)
+		ackRecord := strings.TrimSpace(string(ackBytes))
+		pidBytes, _ := os.ReadFile(config.PIDPath)
+		pidRecord := strings.TrimSpace(string(pidBytes))
+		if ackRecord != "" {
+			ackFields := strings.Fields(ackRecord)
+			ackBase, ackDone := ackRecord, false
+			if len(ackFields) == 3 && ackFields[2] == "done" {
+				ackBase = ackFields[0] + " " + ackFields[1]
+				ackDone = true
+			}
+			if pidRecord == ackBase {
+				if config.ProbeDaemonState() == config.DaemonProbeAlive {
+					_ = os.Remove(config.AckPath)
+					return true
+				}
+				if config.ProbeDaemonState() == config.DaemonProbeConfirmedDead {
+					// Acked and now provably dead: mid-boot death.
+					_ = os.Remove(config.AckPath)
+					return false
+				}
+			}
+			if ackDone && !config.PIDFilePresent() {
+				// Child acked and completed a normal empty-fleet exit.
+				_ = os.Remove(config.AckPath)
+				return true
+			}
+			if !ackDone && !config.PIDFilePresent() {
+				// Acked but the PID file vanished without the done
+				// marker: the child died mid-boot.
+				_ = os.Remove(config.AckPath)
+				return false
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	_ = os.Remove(config.AckPath)
+	return false
 }
 
 func queueMinionRun(filename string) {
@@ -238,7 +301,10 @@ func queueMinionRun(filename string) {
 	fmt.Printf("%s\n", successStyle.Render(fmt.Sprintf("Running %s...", displayName)))
 
 	if !isDaemonRunning() {
-		runDetached()
+		if !runDetached() {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup. The queued run stays queued and will execute on the next successful start."))
+			os.Exit(1)
+		}
 	}
 }
 
@@ -271,9 +337,17 @@ func logMessage(level, minionName, msg string) {
 }
 
 func runDaemon() {
-	if err := os.WriteFile(config.PIDPath, []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+	pidRecord := fmt.Sprintf("%d", os.Getpid())
+	if bootTime := selfBootTime(); bootTime != "" {
+		pidRecord = fmt.Sprintf("%d %s", os.Getpid(), bootTime)
+	}
+	if err := os.WriteFile(config.PIDPath, []byte(pidRecord), 0644); err != nil {
 		fmt.Printf("Warning: Failed to write PID file: %v\n", err)
 	}
+	// Boot handshake: the parent that spawned us waits for this record. It
+	// is deliberately NOT removed here — even an idle-exit within the
+	// first tick leaves evidence that a daemon booted and finished.
+	_ = os.WriteFile(config.AckPath, []byte(pidRecord), 0600)
 	defer os.Remove(config.PIDPath)
 
 	timeStr := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(time.Now().Format("2006-01-02 15:04:05"))
@@ -326,6 +400,11 @@ func runDaemon() {
 				activeMinions, _ := dbStore.GetActiveMinions()
 				chainCount, _ := dbStore.GetChainDataCount()
 				if len(activeJobs) == 0 && len(activeMinions) == 0 && chainCount == 0 {
+					// Normal idle exit: mark the boot-ack so the parent
+					// that spawned us can tell this apart from a mid-boot
+					// death (which leaves the ack without the marker).
+					// Written before the deferred PID-file removal.
+					_ = os.WriteFile(config.AckPath, []byte(pidRecord+" done"), 0600)
 					return
 				}
 			}
